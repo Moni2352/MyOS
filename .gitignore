@@ -50,3 +50,27 @@ modules.order
 Module.symvers
 Mkfile.old
 dkms.conf
+
+# Compiled files
+*.o
+*.obj
+*.elf
+*.exe
+*.bin
+
+!tools/limine/*.bin
+!tools/limine/*.exe
+!tools/limine/*.elf
+
+# Build output
+/build/
+
+# Generated disk images
+*.iso
+
+# Debug files
+*.pdb
+*.ilk
+
+# Editor settings
+.vscode/
