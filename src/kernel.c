@@ -1,8 +1,18 @@
-
 #include <stdint.h>
 #include <stddef.h>
 #include <limine.h>
 #include <stdbool.h>
+#include <console.h>
+#include <keyboard.h>
+#include <io.h>
+#include <idt.h>
+#include <pic.h>
+#include <stddef.h>
+#include <shell.h>
+#include <mem.h>
+#include <pmm.h>
+#include <heap.h>
+#include <shell.h>
 
 // Tell Limine where our requests begin.
 __attribute__((used, section(".limine_requests_start"), aligned(8)))
@@ -21,16 +31,30 @@ static volatile struct limine_framebuffer_request framebuffer_request = {
     .revision = 0
 };
 
+__attribute__((used, section(".limine_requests"), aligned(8)))
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST_ID,
+    .revision = 0
+};
+
+__attribute__((used, section(".limine_requests"), aligned(8)))
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST_ID,
+    .revision = 0
+};
+
 // Tell Limine where our requests end.
 __attribute__((used, section(".limine_requests_end"), aligned(8)))
 static volatile uint64_t limine_requests_end_marker[2] =
     LIMINE_REQUESTS_END_MARKER;
 
+// CHANGED: cli first, so a halt stays halted even after interrupts are enabled.
 static void hcf(void)
 {
+    __asm__ volatile ("cli");
     for (;;)
     {
-        __asm__ ("hlt");;
+        __asm__ volatile ("hlt");
     }
 }
 
@@ -43,7 +67,7 @@ static uint32_t fb_channel(uint8_t value, uint8_t mask_size, uint8_t mask_shift)
 static uint32_t fb_pixel(struct limine_framebuffer *fb, uint8_t red, uint8_t green, uint8_t blue)
 {
     return fb_channel(red, fb->red_mask_size, fb->red_mask_shift)
-        | fb_channel(green, fb->blue_mask_size, fb->blue_mask_shift)
+        | fb_channel(green, fb->green_mask_size, fb->green_mask_shift)
         | fb_channel(blue, fb->blue_mask_size, fb->blue_mask_shift);
 }
 
@@ -84,26 +108,10 @@ static void set_pixel(uint64_t x, uint64_t y)
         0x00FFFFFF;
 }
 
-
-
 // COM1 serial port
 #define SERIAL_PORT 0x3F8
 
-// Write one byte to an I/O port.
-static inline void outb(uint16_t port, uint8_t value)
-{
-    __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
-}
-
-// Read one byte from an I/O port.
-static inline uint8_t inb(uint16_t port)
-{
-    uint8_t value;
-
-    __asm__ volatile ("inb %1, %0" : "=a"(value) : "Nd"(port));
-
-    return value;
-}
+// (outb and inb come from <io.h>)
 
 // Initialize the serial port.
 void serial_init(void)
@@ -211,6 +219,19 @@ void serialtest(void){
         serial_write("Pitch:  ");
         serial_write_u64(fb->pitch);
         serial_write("\n");
+
+        if (response->revision >= 1) {
+            serial_write("Supported modes:\n");
+            for (uint64_t i = 0; i < fb->mode_count; i++) {
+                struct limine_video_mode *m = fb->modes[i];
+                serial_write_u64(m->width);
+                serial_write("x");
+                serial_write_u64(m->height);
+                serial_write("x");
+                serial_write_u64(m->bpp);
+                serial_write("\n");
+            }
+        }
     }
 
     serial_write("--------------------\n");
@@ -230,40 +251,43 @@ void _start(void)
         hcf();
     }
 
-    // for (uint64_t i = 0; i < framebuffer_request.response->framebuffer_count; i++)
-    // {
-    //     struct limine_framebuffer *framebuffer = framebuffer_request.response->framebuffers[i];
+        struct limine_framebuffer *fb =
+        framebuffer_request.response->framebuffers[0];
 
-    //     if (framebuffer->memory_model != LIMINE_FRAMEBUFFER_RGB || framebuffer->bpp != 32)
-    //     {
-    //         hcf();
-    //     }
+    console_init(fb, 2);
+    idt_init();                      // faults print a report from here on
 
-    //     fb_pattern(framebuffer);
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        console_writeline("Limine gave no memory map.");
+        hcf();
+    }
+
+    mem_init(memmap_request.response, hhdm_request.response->offset);
+
+    if (!pmm_init()) {
+        console_writeline("pmm_init failed.");
+        hcf();
+    }
+    if (!heap_init(4096)) {          // 4096 pages = 16 MB
+        console_writeline("heap_init failed.");
+        hcf();
+    }
+
+    console_writeline("Hello, World!");
+    console_setforegroundcolor(COLOR_CYAN);
+
+    pic_init();
+    keyboard_init();
+    __asm__ volatile ("sti");
+
+    shell_run();
+
+    // // Echo typed characters. keyboard_waitforkeypress sleeps with hlt
+    // // until a key interrupt fills the buffer.
+    // for (;;) {
+    //     char c = keyboard_waitforkeypress();
+    //     console_putc(c);
     // }
 
-    set_pixel(1,1);
-
-    // struct limine_framebuffer *fb =
-    //     framebuffer_request.response->framebuffers[0];
-
-    // volatile uint32_t *pixels =
-    //     (volatile uint32_t *)fb->address;
-
-    // // Fill the first 100 x 100 pixels with red.
-    // for (uint64_t y = 0; y < 100; y++)
-    // {
-    //     for (uint64_t x = 0; x < 100; x++)
-    //     {
-    //         volatile uint32_t *pixel =
-    //             (volatile uint32_t *)
-    //             ((uintptr_t)fb->address + y * fb->pitch + x * 4);
-
-    //         *pixel = 0x00FFFFFF;
-    //     }
-    // }
-
-    serialtest();
-
-    hcf();
+    //serialtest();
 }

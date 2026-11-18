@@ -1,4 +1,3 @@
-
 $ErrorActionPreference = "Stop"
 
 # Navigate to the project directory
@@ -12,8 +11,9 @@ Write-Host "`n[2/6] Compiling kernel..." -ForegroundColor Cyan
 
 $objects = @()
 
+# C files
 Get-ChildItem src -Filter *.c | ForEach-Object {
-    $obj = "build/$($_.BaseName).o"
+    $obj = "build/$($_.Name).o"
 
     clang --target=x86_64-unknown-none-elf `
         -std=c11 `
@@ -21,6 +21,7 @@ Get-ChildItem src -Filter *.c | ForEach-Object {
         -fno-stack-protector `
         -fno-pic `
         -mno-red-zone `
+        -mno-sse -mno-mmx `
         -mcmodel=kernel `
         -Wall -Wextra `
         -Iinclude `
@@ -33,6 +34,23 @@ Get-ChildItem src -Filter *.c | ForEach-Object {
 
     $objects += $obj
 }
+
+# Assembly files
+Get-ChildItem src -Filter *.S | ForEach-Object {
+    $obj = "build/$($_.Name).o"
+
+    clang --target=x86_64-unknown-none-elf `
+        -c $_.FullName `
+        -o $obj
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Assembly failed for $($_.Name)."
+    }
+
+    $objects += $obj
+}
+
+Write-Host "Objects: $($objects -join ', ')"
 
 Write-Host "`n[3/6] Linking kernel..." -ForegroundColor Cyan
 
@@ -55,8 +73,6 @@ Copy-Item build/kernel.elf iso_root/boot/kernel.elf -Force
 Write-Host "`n[5/6] Creating ISO..." -ForegroundColor Cyan
 
 $Xorriso = "C:\msys64\usr\bin\xorriso.exe"
-
-Write-Host "`n[5/6] Creating ISO..." -ForegroundColor Cyan
 
 & $Xorriso -as mkisofs -R -r -J `
     -b boot/limine-bios-cd.bin `
@@ -85,4 +101,4 @@ Write-Host "`nBUILD SUCCESSFUL!" -ForegroundColor Green
 Write-Host "Output: $PSScriptRoot\build\MyOS.iso"
 
 Write-Host "Executing ISO"
-qemu-system-x86_64 -machine q35 -m 256M -cdrom build\MyOS.iso -boot order=d
+qemu-system-x86_64 -machine q35 -m 256M -cdrom build\MyOS.iso -boot order=d -serial file:build\serial.log
