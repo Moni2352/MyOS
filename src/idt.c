@@ -1,4 +1,5 @@
 #include <idt.h>
+#include <gdt.h>
 #include <stdint.h>
 
 #define IDT_ENTRIES 256
@@ -20,18 +21,17 @@ struct idt_ptr {
 
 static struct idt_entry idt[IDT_ENTRIES];
 
-extern void isr_keyboard_stub(void);   // defined in isr.S
+extern void isr_keyboard_stub(void);                 // isr.S
+extern void (*const isr_stub_table[32])(void);       // exceptions.S
 
-// NEW: table of the 32 exception stubs, defined in exceptions.S
-extern void (*const isr_stub_table[32])(void);
-
-static void idt_set_gate(int vector, void (*handler)(void), uint16_t selector)
+// ist: 0 = use the current stack, 1..7 = use that IST stack from the TSS.
+static void idt_set_gate(int vector, void (*handler)(void), uint16_t selector, uint8_t ist)
 {
     uint64_t addr = (uint64_t)handler;
 
     idt[vector].offset_low  = addr & 0xFFFF;
     idt[vector].selector    = selector;
-    idt[vector].ist         = 0;
+    idt[vector].ist         = ist & 0x7;
     idt[vector].type_attr   = 0x8E;            // present, ring 0, interrupt gate
     idt[vector].offset_mid  = (addr >> 16) & 0xFFFF;
     idt[vector].offset_high = (uint32_t)(addr >> 32);
@@ -40,16 +40,12 @@ static void idt_set_gate(int vector, void (*handler)(void), uint16_t selector)
 
 void idt_init(void)
 {
-    // Reuse the code segment Limine already loaded.
-    uint16_t cs;
-    __asm__ volatile ("mov %%cs, %0" : "=r"(cs));
-
-    // NEW: CPU exceptions, vectors 0-31
     for (int i = 0; i < 32; i++) {
-        idt_set_gate(i, isr_stub_table[i], cs);
+        // Vector 8 (double fault) always runs on its own known-good stack.
+        idt_set_gate(i, isr_stub_table[i], GDT_KERNEL_CODE, i == 8 ? 1 : 0);
     }
 
-    idt_set_gate(33, isr_keyboard_stub, cs);   // 32 + IRQ1
+    idt_set_gate(33, isr_keyboard_stub, GDT_KERNEL_CODE, 0);   // 32 + IRQ1
 
     struct idt_ptr ptr = { sizeof(idt) - 1, (uint64_t)&idt };
     __asm__ volatile ("lidt %0" : : "m"(ptr));

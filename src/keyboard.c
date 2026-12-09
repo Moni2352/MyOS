@@ -1,3 +1,4 @@
+
 #include <keyboard.h>
 #include <io.h>
 #include <stdint.h>
@@ -7,6 +8,18 @@
 #define PS2_STATUS    0x64
 #define PIC1_CMD      0x20
 #define KBD_BUF_SIZE  256
+
+
+// --------------------------------------------------
+// Modifier state
+// --------------------------------------------------
+
+volatile keyboard_modifiers_t keyboard_modifiers = {0};
+
+
+// --------------------------------------------------
+// Scancode translation tables (US QWERTY)
+// --------------------------------------------------
 
 static const char normal[58] = {
     0, 27, '1','2','3','4','5','6','7','8','9','0','-','=','\b','\t',
@@ -22,84 +35,350 @@ static const char shifted[58] = {
     'Z','X','C','V','B','N','M','<','>','?', 0,'*', 0,' '
 };
 
-// Ring buffer: the interrupt handler writes head, keyboard_poll writes tail.
-static volatile char     kbd_buf[KBD_BUF_SIZE];
+
+// --------------------------------------------------
+// Keyboard event buffer
+// --------------------------------------------------
+
+static volatile keyboard_event_t kbd_buf[KBD_BUF_SIZE];
+
 static volatile uint32_t kbd_head = 0;
 static volatile uint32_t kbd_tail = 0;
 
-// Your old decoding logic, now fed one scancode at a time.
-static char decode(uint8_t sc) {
-    static bool shift = false;
+
+// --------------------------------------------------
+// Scancode decoder
+// --------------------------------------------------
+
+static keyboard_event_t decode(uint8_t sc)
+{
     static bool extended = false;
+    static uint8_t pause_remaining = 0;
+
+    keyboard_event_t event = { KEY_NONE, 0 };
+
+    // ----------------------------------------------
+    // Pause/Break sequence
+    // ----------------------------------------------
+
+    if (pause_remaining > 0) {
+        pause_remaining--;
+        return event;
+    }
+
+    if (sc == 0xE1) {
+        extended = false;
+        pause_remaining = 5;
+        return event;
+    }
+
+    // ----------------------------------------------
+    // Extended key prefix
+    // ----------------------------------------------
 
     if (sc == 0xE0) {
         extended = true;
-        return 0;
+        return event;
     }
 
-    if (extended) {
-        extended = false;
-        return 0;
-    }
+    bool is_extended = extended;
+    extended = false;
 
-    bool released = sc & 0x80;
+    bool released = (sc & 0x80) != 0;
     sc &= 0x7F;
 
-    if (sc == 0x2A || sc == 0x36) {
-        shift = !released;
-        return 0;
+
+    // ----------------------------------------------
+    // Extended keys
+    // ----------------------------------------------
+
+    if (is_extended)
+    {
+        // Right Ctrl
+        if (sc == 0x1D) {
+            keyboard_modifiers.right_ctrl = !released;
+            return event;
+        }
+
+        // Right Alt
+        if (sc == 0x38) {
+            keyboard_modifiers.right_alt = !released;
+            return event;
+        }
+
+        // Ignore key releases
+        if (released)
+            return event;
+
+        switch (sc)
+        {
+            case 0x48:
+                event.type = KEY_UP;
+                break;
+
+            case 0x50:
+                event.type = KEY_DOWN;
+                break;
+
+            case 0x4B:
+                event.type = KEY_LEFT;
+                break;
+
+            case 0x4D:
+                event.type = KEY_RIGHT;
+                break;
+
+            case 0x53:
+                event.type = KEY_DELETE;
+                break;
+
+            case 0x52:
+                event.type = KEY_INSERT;
+                break;
+
+            case 0x47:
+                event.type = KEY_HOME;
+                break;
+
+            case 0x4F:
+                event.type = KEY_END;
+                break;
+
+            case 0x49:
+                event.type = KEY_PAGE_UP;
+                break;
+
+            case 0x51:
+                event.type = KEY_PAGE_DOWN;
+                break;
+        }
+
+        return event;
     }
 
-    if (released || sc >= sizeof(normal)) {
-        return 0;
+
+    // ----------------------------------------------
+    // Shift
+    // ----------------------------------------------
+
+    if (sc == 0x2A) {
+        keyboard_modifiers.left_shift = !released;
+        return event;
     }
 
-    return shift ? shifted[sc] : normal[sc];
+    if (sc == 0x36) {
+        keyboard_modifiers.right_shift = !released;
+        return event;
+    }
+
+
+    // ----------------------------------------------
+    // Ctrl
+    // ----------------------------------------------
+
+    if (sc == 0x1D) {
+        keyboard_modifiers.left_ctrl = !released;
+        return event;
+    }
+
+
+    // ----------------------------------------------
+    // Alt
+    // ----------------------------------------------
+
+    if (sc == 0x38) {
+        keyboard_modifiers.left_alt = !released;
+        return event;
+    }
+
+
+    // ----------------------------------------------
+    // Caps Lock
+    // ----------------------------------------------
+
+    if (sc == 0x3A) {
+        if (!released) {
+            keyboard_modifiers.caps_lock =
+                !keyboard_modifiers.caps_lock;
+        }
+
+        return event;
+    }
+
+
+    // ----------------------------------------------
+    // Ignore releases and invalid scancodes
+    // ----------------------------------------------
+
+    if (released || sc >= sizeof(normal))
+        return event;
+
+
+    // ----------------------------------------------
+    // Character translation
+    // ----------------------------------------------
+
+    char c = normal[sc];
+
+    if (!c)
+        return event;
+
+
+    bool shift =
+        keyboard_modifiers.left_shift ||
+        keyboard_modifiers.right_shift;
+
+    bool ctrl =
+        keyboard_modifiers.left_ctrl ||
+        keyboard_modifiers.right_ctrl;
+
+
+    // Ctrl + letter
+    if (ctrl && c >= 'a' && c <= 'z') {
+        c = c - 'a' + 1;
+    }
+
+    // Shift + Caps Lock
+    else if (c >= 'a' && c <= 'z') {
+        if (shift != keyboard_modifiers.caps_lock)
+            c = shifted[sc];
+    }
+
+    // Shift + other characters
+    else if (shift) {
+        c = shifted[sc];
+    }
+
+
+    event.type = KEY_CHAR;
+    event.character = c;
+
+    return event;
 }
 
-void keyboard_init(void) {
-    // Throw away anything already waiting in the controller.
+
+// --------------------------------------------------
+// Initialization
+// --------------------------------------------------
+
+void keyboard_init(void)
+{
     while (inb(PS2_STATUS) & 1) {
         (void)inb(PS2_DATA);
     }
+
+    kbd_head = 0;
+    kbd_tail = 0;
+
+    keyboard_modifiers = (keyboard_modifiers_t){0};
 }
 
-// Called from isr.S, so it must NOT be static.
-// Keep it short: no printing, no waiting.
-void keyboard_irq_handler(void) {
-    uint8_t sc = inb(PS2_DATA);
-    char c = decode(sc);
 
-    if (c) {
+// --------------------------------------------------
+// Interrupt handler
+// --------------------------------------------------
+
+void keyboard_irq_handler(void)
+{
+    uint8_t sc = inb(PS2_DATA);
+
+    keyboard_event_t event = decode(sc);
+
+    if (event.type != KEY_NONE)
+    {
         uint32_t next = (kbd_head + 1) % KBD_BUF_SIZE;
-        if (next != kbd_tail) {          // drop the key if the buffer is full
-            kbd_buf[kbd_head] = c;
+
+        if (next != kbd_tail)
+        {
+            kbd_buf[kbd_head] = event;
             kbd_head = next;
         }
     }
 
-    outb(PIC1_CMD, 0x20);                // EOI: without this, no more IRQs arrive
+    // End of interrupt
+    outb(PIC1_CMD, 0x20);
 }
 
-// Same signature as before, but reads from the buffer instead of the hardware.
-char keyboard_poll(void) {
-    if (kbd_tail == kbd_head) {
-        return 0;
-    }
 
-    char c = kbd_buf[kbd_tail];
+// --------------------------------------------------
+// Non-blocking event input
+// --------------------------------------------------
+
+keyboard_event_t keyboard_poll_event(void)
+{
+    keyboard_event_t event = { KEY_NONE, 0 };
+
+    if (kbd_tail == kbd_head)
+        return event;
+
+    event = kbd_buf[kbd_tail];
+
     kbd_tail = (kbd_tail + 1) % KBD_BUF_SIZE;
-    return c;
+
+    return event;
 }
 
-char keyboard_waitforkeypress(void) {
-    for (;;) {
+
+// --------------------------------------------------
+// Blocking event input
+// --------------------------------------------------
+
+keyboard_event_t keyboard_waitforevent(void)
+{
+    for (;;)
+    {
         __asm__ volatile ("cli");
-        char c = keyboard_poll();
-        if (c) {
+
+        keyboard_event_t event = keyboard_poll_event();
+
+        if (event.type != KEY_NONE)
+        {
             __asm__ volatile ("sti");
-            return c;
+            return event;
         }
-        __asm__ volatile ("sti; hlt");   // sleep until the next interrupt
+
+        __asm__ volatile ("sti; hlt");
     }
+}
+
+
+// --------------------------------------------------
+// Non-blocking character input
+// --------------------------------------------------
+
+char keyboard_poll(void)
+{
+    keyboard_event_t event = keyboard_poll_event();
+
+    if (event.type == KEY_CHAR)
+        return event.character;
+
+    return 0;
+}
+
+
+// --------------------------------------------------
+// Blocking character input
+// --------------------------------------------------
+
+char keyboard_waitforkeypress(void)
+{
+    for (;;)
+    {
+        keyboard_event_t event = keyboard_waitforevent();
+
+        if (event.type == KEY_CHAR)
+            return event.character;
+    }
+}
+
+
+// --------------------------------------------------
+// Modifier access
+// --------------------------------------------------
+
+const volatile keyboard_modifiers_t*
+keyboard_get_modifiers(void)
+{
+    return &keyboard_modifiers;
 }

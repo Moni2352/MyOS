@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <keyboard.h>
 
 struct limine_framebuffer;
 
@@ -21,6 +22,10 @@ void console_setforegroundcolor(struct character_color color);
 void console_setbackgroundcolor(struct character_color color);
 void console_setinvisiblebackground(bool check);
 size_t console_readline(char *buf, size_t max);
+char console_readchar();
+keyboard_event_t console_readkey(void);
+
+void console_get_size(int *rows, int *columns);
 
 void console_write_hex(uint64_t value);   // "0x1F4", no leading zeros
 void console_write_dec(uint64_t value);

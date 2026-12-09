@@ -13,6 +13,8 @@
 #include <pmm.h>
 #include <heap.h>
 #include <shell.h>
+#include <fs.h>
+#include <gdt.h>
 
 // Tell Limine where our requests begin.
 __attribute__((used, section(".limine_requests_start"), aligned(8)))
@@ -255,7 +257,9 @@ void _start(void)
         framebuffer_request.response->framebuffers[0];
 
     console_init(fb, 2);
-    idt_init();                      // faults print a report from here on
+
+    gdt_init();      // new: must come before idt_init(), which uses its selectors
+    idt_init();
 
     if (memmap_request.response == NULL || hhdm_request.response == NULL) {
         console_writeline("Limine gave no memory map.");
@@ -268,12 +272,16 @@ void _start(void)
         console_writeline("pmm_init failed.");
         hcf();
     }
-    if (!heap_init(4096)) {          // 4096 pages = 16 MB
+    if (!heap_init(4096)) {
         console_writeline("heap_init failed.");
         hcf();
     }
+    if (!fs_init()) {
+        console_writeline("fs_init failed.");
+        hcf();
+    }
 
-    console_writeline("Hello, World!");
+    // console_writeline("Hello, World!");
     console_setforegroundcolor(COLOR_CYAN);
 
     pic_init();

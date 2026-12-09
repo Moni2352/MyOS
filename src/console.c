@@ -56,6 +56,12 @@ void console_init(struct limine_framebuffer *fb, int FontSize) {
     isclearbackground = false;
 }
 
+void console_get_size(int *rows, int *columns) {
+    *rows = Console_Rows;
+    *columns = Console_Columns;
+    return;
+}
+
 // Cursor position is in character cells, not pixels.
 void console_set_cursor(int x, int y) {
     if (x < 0 || y < 0) return;
@@ -223,6 +229,17 @@ size_t console_readline(char *buf, size_t max) {
     }
     buf[len] = '\0';
     return len;
+}
+
+char console_readchar() //interupt bool prevents printing key to screen
+{
+    char key = keyboard_waitforkeypress();
+    return key;
+}
+
+keyboard_event_t console_readkey(void)
+{
+    return keyboard_waitforevent();
 }
 
 void console_write_hex(uint64_t value) {

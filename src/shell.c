@@ -4,6 +4,9 @@
 #include <mem.h>
 #include <pmm.h>
 #include <heap.h>
+#include <fs.h>
+#include <stdbool.h>
+#include <texteditor.h>
 
 #define MAX_ARGS 8
 
@@ -122,6 +125,146 @@ static void cmd_memtest(int argc, char **argv)
                       ? "heap freed ok" : "FAIL: heap leak");
 }
 
+static void fail(const char *cmd, int err)
+{
+    console_write(cmd);
+    console_write(": ");
+    console_writeline(fs_strerror(err));
+}
+
+// Creates a file or directory from a path like "a/b/name".
+static int make_node(const char *path, bool is_dir)
+{
+    struct node *dir;
+    char name[FS_NAME_MAX + 1];
+
+    int r = fs_split_path(path, &dir, name);
+    if (r != FS_OK) return r;
+
+    return fs_create(dir, name, is_dir, NULL);
+}
+
+static void cmd_pwd(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+
+    char path[FS_PATH_MAX];
+    fs_path(fs_cwd(), path, sizeof path);
+    console_writeline(path);
+}
+
+static void cmd_ls(int argc, char **argv)
+{
+    struct node *n = (argc > 1) ? fs_resolve(argv[1]) : fs_cwd();
+
+    if (n == NULL) {
+        fail("ls", FS_ERR_NOT_FOUND);
+        return;
+    }
+
+    if (!n->is_dir) {                      // ls on a file: show just that file
+        console_write(n->name);
+        console_write("  (");
+        console_write_dec(n->size);
+        console_writeline(" bytes)");
+        return;
+    }
+
+    for (struct node *c = n->children; c != NULL; c = c->next) {
+        console_write(c->name);
+        if (c->is_dir) {
+            console_putc('/');
+        } else {
+            console_write("  (");
+            console_write_dec(c->size);
+            console_write(" bytes)");
+        }
+        console_putc('\n');
+    }
+}
+
+static void cmd_cd(int argc, char **argv)
+{
+    struct node *n = (argc > 1) ? fs_resolve(argv[1]) : fs_root();
+
+    if (n == NULL)    { fail("cd", FS_ERR_NOT_FOUND); return; }
+    if (!n->is_dir)   { fail("cd", FS_ERR_NOT_DIR);   return; }
+
+    fs_set_cwd(n);
+}
+
+void cmd_mkdir(int argc, char **argv)
+{
+    if (argc < 2) { console_writeline("usage: mkdir <path>"); return; }
+
+    int r = make_node(argv[1], true);
+    if (r != FS_OK) fail("mkdir", r);
+}
+
+static void cmd_touch(int argc, char **argv)
+{
+    if (argc < 2) { console_writeline("usage: touch <path>"); return; }
+
+    if (fs_resolve(argv[1]) != NULL) return;   // already exists: nothing to do
+
+    int r = make_node(argv[1], false);
+    if (r != FS_OK) fail("touch", r);
+}
+
+static void cmd_rm(int argc, char **argv)
+{
+    if (argc < 2) { console_writeline("usage: rm <path>"); return; }
+
+    struct node *n = fs_resolve(argv[1]);
+    if (n == NULL) { fail("rm", FS_ERR_NOT_FOUND); return; }
+
+    int r = fs_remove(n);
+    if (r != FS_OK) fail("rm", r);
+}
+
+static void cmd_cat(int argc, char **argv)
+{
+    if (argc < 2) { console_writeline("usage: cat <path>"); return; }
+
+    struct node *n = fs_resolve(argv[1]);
+    if (n == NULL)  { fail("cat", FS_ERR_NOT_FOUND); return; }
+    if (n->is_dir)  { fail("cat", FS_ERR_IS_DIR);    return; }
+
+    for (size_t i = 0; i < n->size; i++) console_putc(n->data[i]);
+}
+
+// write <path> <text...>  replaces the file's contents (creates it if needed)
+static void cmd_write(int argc, char **argv)
+{
+    if (argc < 3) { console_writeline("usage: write <path> <text...>"); return; }
+
+    struct node *n = fs_resolve(argv[1]);
+
+    if (n == NULL) {
+        struct node *dir;
+        char name[FS_NAME_MAX + 1];
+
+        int r = fs_split_path(argv[1], &dir, name);
+        if (r == FS_OK) r = fs_create(dir, name, false, &n);
+        if (r != FS_OK) { fail("write", r); return; }
+    }
+
+    // Join the remaining words with single spaces and end with a newline.
+    char text[FS_PATH_MAX + 2];
+    size_t len = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (i > 2 && len < sizeof text - 2) text[len++] = ' ';
+        for (const char *s = argv[i]; *s && len < sizeof text - 2; s++) {
+            text[len++] = *s;
+        }
+    }
+    text[len++] = '\n';
+
+    int r = fs_write(n, text, len);
+    if (r != FS_OK) fail("write", r);
+}
+
 static const struct command commands[] = {
     { "help",  "list commands",       cmd_help  },
     { "clear", "clear the screen",    cmd_clear },
@@ -129,6 +272,15 @@ static const struct command commands[] = {
     { "memmap",  "print the memory map",        cmd_memmap  },
     { "meminfo", "show memory usage",           cmd_meminfo },
     { "memtest", "run allocator self-tests",    cmd_memtest },
+    { "pwd",   "print the current directory",     cmd_pwd   },
+    { "ls",    "list a directory",                cmd_ls    },
+    { "cd",    "change directory",                cmd_cd    },
+    { "mkdir", "create a directory",              cmd_mkdir },
+    { "touch", "create an empty file",            cmd_touch },
+    { "rm",    "remove a file or empty directory", cmd_rm   },
+    { "cat",   "print a file",                    cmd_cat   },
+    { "write", "write <path> <text>: set file contents", cmd_write },
+    { "edit", "edit <path>: opens file in text editor", cmd_launchtexteditor },
 };
 
 #define NUM_COMMANDS (sizeof commands / sizeof commands[0])
@@ -164,9 +316,13 @@ static void run_command(char *line)
 void shell_run(void)
 {
     char line[128];
+    char path[FS_PATH_MAX];
 
     for (;;) {
+        fs_path(fs_cwd(), path, sizeof path);
+        console_write(path);
         console_write("> ");
+
         console_readline(line, sizeof line);
         run_command(line);
     }
